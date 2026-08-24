@@ -297,8 +297,13 @@ jobs:
           # loadable against this kernel. Losing any of them produces a kernel
           # that boots to a black screen with no modules, which is expensive to
           # diagnose on-device.
+          # NB: the quotes around the LOCALVERSION value are part of the
+          # .config line and must survive into $opt, hence the backslashes -
+          # a bare CONFIG_LOCALVERSION="-4k" in this list would be word-split
+          # into CONFIG_LOCALVERSION=-4k and never match.
           for opt in CONFIG_MODVERSIONS=y CONFIG_MODULE_SIG_PROTECT=y \
-                     CONFIG_MODULE_UNLOAD=y CONFIG_LOCALVERSION="-4k"; do
+                     CONFIG_MODULE_UNLOAD=y \
+                     "CONFIG_LOCALVERSION=\"${EXPECT_LOCALVERSION}\""; do
             if grep -qxF "$opt" "$ART/build.config.resolved"; then
               echo "  ok      $opt"
             else
