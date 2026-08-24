@@ -1,0 +1,8 @@
+# Build outputs, if anyone ever builds locally in a clone of this repo.
+out/
+artifacts/
+bazel-*
+
+# Optional local stock template. Uncomment the second line if you do want to
+# commit it (40 MiB); the workflow reads boot/boot.img when it is present.
+boot/boot.img

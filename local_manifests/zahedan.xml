@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Local manifest for the Daria Bond 1 (zahedan) GKI kernel.
+
+  The base manifest is
+    https://android.googlesource.com/kernel/manifest -b common-android15-6.6
+  which floats `kernel/common` on the branch head (android15-6.6). The stock
+  zahedan kernel is
+    6.6.50-android15-8-gf4d86b214f24-ab13441063-4k
+  so this manifest pins `kernel/common` to a fixed *release tag* instead, to
+  keep SUBLEVEL (50) and KMI_GENERATION (8) identical to stock. A floating
+  branch head would drift to 6.6.60+ and change the KMI.
+
+  @GKI_TAG@ is substituted by scripts/setup-workspace.sh from $GKI_TAG.
+
+  Nothing else is overridden: this is a plain, unmodified GKI build.
+-->
+<manifest>
+  <!-- A project's revision cannot be changed in place; remove, then re-add. -->
+  <remove-project name="kernel/common" />
+  <project path="common" name="kernel/common" remote="aosp"
+           revision="refs/tags/@GKI_TAG@" clone-depth="1" />
+</manifest>

@@ -1,0 +1,606 @@
+# ---------------------------------------------------------------------------
+# Daria Bond 1 (zahedan) - Android 15 GKI kernel, built from AOSP sources
+#
+# One variant only: a plain, unmodified GKI kernel. No DroidSpaces, no
+# permissive-SELinux patch, no in-kernel root. The kernel is built from
+#   kernel/common @ refs/tags/android15-6.6.50_r00
+# which is the release tag matching the stock zahedan kernel
+#   6.6.50-android15-8-gf4d86b214f24-ab13441063-4k
+# (same SUBLEVEL 50, same KMI_GENERATION 8, same CONFIG_LOCALVERSION="-4k").
+#
+# Why the stock vendor modules keep working:
+#   * CONFIG_MODVERSIONS=y, and same_magic() skips everything up to the first
+#     space of the vermagic string, so the release-string difference between
+#     our build and stock is ignored. Only "SMP preempt mod_unload modversions
+#     aarch64" plus the per-symbol CRCs have to agree - and those come from the
+#     KMI generation, which is pinned above.
+#   * CONFIG_MODULE_SIG_PROTECT=y hard-codes sig_enforce=false, so unsigned /
+#     foreign-signed modules load.
+#
+# Outputs: Image, Image.gz, Image.lz4, System.map, an AnyKernel3 zip and a
+# flashable boot.img (header v4, empty cmdline, gzip kernel, AVB hash footer
+# padded to the 40 MiB boot partition - unsigned, so an unlocked bootloader is
+# required, which flashing a custom kernel needs anyway).
+# ---------------------------------------------------------------------------
+name: Build zahedan kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      gki_tag:
+        description: "kernel/common tag to build. Must keep SUBLEVEL=50 and KMI_GENERATION=8 or the stock vendor modules stop loading."
+        type: string
+        default: android15-6.6.50_r00
+      lto:
+        description: "Link-time optimisation. default = whatever gki_defconfig asks for (full). thin is ~2x faster to link and still boots."
+        type: choice
+        default: default
+        options: [default, thin, full, none]
+      stamp:
+        description: "Embed the git SHA in the kernel release string (--config=stamp). Off means the release string ends in -maybe-dirty."
+        type: boolean
+        default: false
+      relax_kmi_checks:
+        description: "Disable the KMI symbol-list checks. Only needed if a pristine tree unexpectedly fails them."
+        type: boolean
+        default: false
+      boot_img_url:
+        description: "Optional direct URL of your STOCK boot.img. If set, the flashable boot.img is repacked from it instead of being built from scratch."
+        type: string
+        default: ""
+      publish_release:
+        description: "Publish a GitHub release with the images, AK3 zip and boot.img attached. Manual runs only."
+        type: boolean
+        default: true
+      disable_sandbox:
+        description: "Add --config=local (disables the Bazel sandbox). Only needed if you hit sandbox errors."
+        type: boolean
+        default: false
+  push:
+    # branches: is required, not decoration. Without it a *tag* push also
+    # matches this trigger, so cutting a release tag would start a fresh
+    # ~40-minute build of the commit the tag points at.
+    branches: [main]
+    paths:
+      - ".github/workflows/build-kernel.yml"
+      - "scripts/**"
+      - "local_manifests/**"
+      - "anykernel3/**"
+
+permissions:
+  # write is needed only by the release job.
+  contents: write
+
+env:
+  # Stock zahedan values; scripts/setup-workspace.sh refuses to continue if the
+  # pinned tree disagrees with any of these.
+  EXPECT_SUBLEVEL: "50"
+  EXPECT_KMI: "8"
+  EXPECT_LOCALVERSION: "-4k"
+  # Kleaf's own launcher provides a hermetic JDK/python/clang; these only keep
+  # Bazel from probing the host toolchain.
+  BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN: "1"
+  # Size of the zahedan boot partition (BOARD_BOOTIMAGE_PARTITION_SIZE).
+  BOOT_PARTITION_SIZE: "41943040"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    # A cold GKI build (sync + full LTO link) is ~60-90 min on a 4-core runner;
+    # the ceiling is generous so a slow fetch cannot fail an otherwise good run.
+    timeout-minutes: 350
+    outputs:
+      kver: ${{ steps.collect.outputs.kver }}
+      release: ${{ steps.collect.outputs.release }}
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+        with:
+          path: recipe
+      - name: Reclaim disk space and pick a workspace location
+        run: |
+          set -euo pipefail
+          echo "::group::before"
+          df -h / /mnt || true
+          echo "::endgroup::"
+
+          # The GKI tree plus prebuilts/clang plus the Bazel sandbox needs
+          # ~45 GB. Drop the pre-installed toolchains we do not use.
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /usr/local/.ghcup \
+            /opt/ghc \
+            /usr/share/swift \
+            /usr/local/share/powershell \
+            /usr/local/lib/node_modules \
+            /opt/hostedtoolcache/CodeQL || true
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+
+          # Prefer the ephemeral /mnt disk: it is the biggest single filesystem
+          # on a GitHub-hosted runner.
+          pick=""
+          for cand in /mnt "$RUNNER_TEMP" "$GITHUB_WORKSPACE/.."; do
+            [ -d "$cand" ] || continue
+            avail=$(df -BG --output=avail "$cand" 2>/dev/null | tail -1 | tr -dc '0-9')
+            [ -n "${avail:-}" ] || continue
+            echo "candidate $cand -> ${avail} GiB free"
+            if [ "$avail" -ge 40 ]; then pick="$cand"; break; fi
+          done
+          [ -n "$pick" ] || { echo "::error::no filesystem with >=40 GiB free"; df -h; exit 1; }
+
+          ws="$pick/zahedan"
+          sudo mkdir -p "$ws"
+          sudo chown "$(id -u):$(id -g)" "$ws"
+          echo "WS=$ws" >> "$GITHUB_ENV"
+          echo "Workspace: $ws"
+
+          echo "::group::after"
+          df -h / /mnt || true
+          echo "::endgroup::"
+
+      - name: Install host build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          # Kleaf ships a hermetic clang/python3/jdk; these are only needed by
+          # repo and by the packaging steps.
+          sudo apt-get install -y --no-install-recommends \
+            git curl python3 rsync zip unzip lz4 zstd jq \
+            ca-certificates
+          repo_bin="$HOME/.bin"
+          mkdir -p "$repo_bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$repo_bin/repo"
+          chmod a+x "$repo_bin/repo"
+          echo "$repo_bin" >> "$GITHUB_PATH"
+
+      - name: Sync GKI sources (repo)
+        env:
+          GKI_TAG: ${{ inputs.gki_tag || 'android15-6.6.50_r00' }}
+        run: |
+          set -euo pipefail
+          # Invoked through `bash` on purpose: this repo is authored on Windows
+          # with core.filemode=false, so a missing exec bit in the index would
+          # only surface here as "Permission denied".
+          bash recipe/scripts/setup-workspace.sh "$WS" recipe/local_manifests/zahedan.xml
+      - name: Build the GKI kernel
+        working-directory: ${{ env.WS }}
+        env:
+          LTO: ${{ inputs.lto || 'default' }}
+          STAMP: ${{ inputs.stamp && '1' || '' }}
+          RELAX_KMI: ${{ inputs.relax_kmi_checks && '1' || '' }}
+          SANDBOX_OFF: ${{ inputs.disable_sandbox && '1' || '' }}
+        run: |
+          set -euo pipefail
+
+          # SOURCE_DATE_EPOCH is consumed by kleaf/impl/stamp.bzl; pinning it
+          # only makes the timestamps inside the image deterministic. GKI builds
+          # are not bit-reproducible by design - compare the resolved .config,
+          # not the Image.
+          export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(date -u +%s)}"
+          export PATH="$PWD/prebuilts/jdk/jdk11/linux-x86/bin:$PATH"
+
+          OUT_DIR="$PWD/out"
+          mkdir -p "$OUT_DIR"
+
+          # tools/bazel is Kleaf's wrapper, not bazel: --output_root is its own
+          # flag and it derives output_user_root/javatmp/cache underneath.
+          # Keeping everything under $WS/out is what keeps the build off the
+          # small root filesystem.
+          startup=(
+            "--output_root=$OUT_DIR"
+          )
+          args=()
+          [ -n "$SANDBOX_OFF" ] && args+=(--config=local)
+          [ -n "$STAMP" ]       && args+=(--config=stamp)
+          [ "$LTO" != "default" ] && args+=("--lto=$LTO")
+          if [ -n "$RELAX_KMI" ]; then
+            # define_common_kernels() sets kmi_symbol_list_strict_mode and
+            # trim_nonlisted_kmi for kernel_aarch64. A pristine release tag
+            # passes both; these are the escape hatch, not the default.
+            args+=(--nokmi_symbol_list_strict_mode --nokmi_symbol_list_violations_check)
+          fi
+
+          echo "LTO=$LTO STAMP=${STAMP:-0} RELAX_KMI=${RELAX_KMI:-0}"
+          echo "+ tools/bazel ${startup[*]} run ${args[*]} //common:kernel_aarch64_dist"
+
+          # kernel_aarch64_dist is the copy_to_dist_dir target created by
+          # define_common_kernels(); `run` (not `build`) is what populates
+          # --dist_dir. It emits Image/Image.gz/Image.lz4, System.map, vmlinux,
+          # the GKI in-tree modules, system_dlkm archives and the GKI
+          # boot-*.img set.
+          tools/bazel "${startup[@]}" run "${args[@]}" \
+            //common:kernel_aarch64_dist -- --dist_dir="$OUT_DIR/dist"
+      - name: Collect kernel artifacts
+        id: collect
+        working-directory: ${{ env.WS }}
+        run: |
+          set -euo pipefail
+          dist="$PWD/out/dist"
+          art="$PWD/artifacts"
+          mkdir -p "$art"
+          [ -d "$dist" ] || { echo "::error::$dist does not exist - the dist target did not run"; exit 1; }
+
+          echo "::group::dist contents"
+          ls -lh "$dist"
+          echo "::endgroup::"
+
+          for f in Image Image.gz Image.lz4 System.map vmlinux.symvers \
+                   modules.builtin modules.builtin.modinfo gki-info.txt \
+                   system_dlkm.modules.load abi_symbollist; do
+            [ -f "$dist/$f" ] && cp -f "$dist/$f" "$art/"
+          done
+          # copy_to_dist_dir(flat = True) puts every declared out in one
+          # directory, so the file names above are the whole contract.
+          [ -f "$art/Image" ]    || { echo "::error::Image missing from dist"; exit 1; }
+          [ -f "$art/Image.gz" ] || { echo "::error::Image.gz missing from dist"; exit 1; }
+
+          # The GKI boot images that gki_artifacts() builds are signed with the
+          # AOSP test key and sized for a 64 MiB partition, so they are NOT the
+          # ones to flash on zahedan (40 MiB, OEM-signed). Kept for reference
+          # under a distinct name; the flashable image is repacked further down.
+          for f in boot.img boot-gz.img boot-lz4.img; do
+            [ -f "$dist/$f" ] && cp -f "$dist/$f" "$art/gki-$f"
+          done
+
+          # vmlinux is ~500 MB uncompressed; keep it, but compressed.
+          if [ -f "$dist/vmlinux" ]; then
+            zstd -q -T0 -19 -o "$art/vmlinux.zst" "$dist/vmlinux" 2>/dev/null \
+              || zstd -q -T0 -o "$art/vmlinux.zst" "$dist/vmlinux"
+          fi
+
+          # In-tree GKI modules (system_dlkm side). Not flashed by anything in
+          # this repo - the device keeps its stock system_dlkm - but useful for
+          # checking a symbol or CRC by hand.
+          mkdir -p "$art/modules"
+          find -L "$dist" -maxdepth 2 -type f -name '*.ko' \
+            -exec cp -f {} "$art/modules/" \; 2>/dev/null || true
+          echo "in-tree modules: $(ls -1 "$art/modules" 2>/dev/null | wc -l)"
+
+          # The release string is the authoritative identity of the build. It is
+          # embedded in the image, so read it back out of the image rather than
+          # reconstructing it from the Makefile.
+          rel="$(grep -a -o -m1 'Linux version [^ ]*' "$dist/vmlinux" 2>/dev/null \
+                 | head -1 | cut -d' ' -f3 || true)"
+          if [ -z "$rel" ]; then
+            rel="$(grep -a -o -m1 '6\.6\.[0-9]\+-android15-[0-9A-Za-z.+-]*' "$art/Image" | head -1 || true)"
+          fi
+          kver="$(sed -n 's/^VERSION = //p' common/Makefile | head -1).$(sed -n 's/^PATCHLEVEL = //p' common/Makefile | head -1).$(sed -n 's/^SUBLEVEL = //p' common/Makefile | head -1)"
+          echo "kver=$kver"       >> "$GITHUB_OUTPUT"
+          echo "release=${rel:-unknown}" >> "$GITHUB_OUTPUT"
+          echo "KVER=$kver"       >> "$GITHUB_ENV"
+          echo "KRELEASE=${rel:-unknown}" >> "$GITHUB_ENV"
+          echo "ART=$art"         >> "$GITHUB_ENV"
+          echo "DIST=$dist"       >> "$GITHUB_ENV"
+          echo "kernel version : $kver"
+          echo "release string : ${rel:-unknown}"
+
+      - name: Verify the build matches stock zahedan
+        working-directory: ${{ env.WS }}
+        run: |
+          set -euo pipefail
+          cfg=""
+          # CONFIG_IKCONFIG_PROC=y in gki_defconfig, so the config is embedded
+          # in the image and can always be recovered from vmlinux.
+          if [ -f "$DIST/vmlinux" ]; then
+            common/scripts/extract-ikconfig "$DIST/vmlinux" > /tmp/built.config 2>/dev/null \
+              && cfg=/tmp/built.config
+          fi
+          if [ -z "$cfg" ]; then
+            cfg="$(find -L out -name .config -path '*kernel_aarch64*' 2>/dev/null | head -1 || true)"
+          fi
+          [ -n "$cfg" ] || { echo "::error::could not recover the built .config"; exit 1; }
+          cp -f "$cfg" "$ART/build.config.resolved"
+
+          fail=0
+          # These four are what make the stock vendor_dlkm / system_dlkm modules
+          # loadable against this kernel. Losing any of them produces a kernel
+          # that boots to a black screen with no modules, which is expensive to
+          # diagnose on-device.
+          for opt in CONFIG_MODVERSIONS=y CONFIG_MODULE_SIG_PROTECT=y \
+                     CONFIG_MODULE_UNLOAD=y CONFIG_LOCALVERSION="-4k"; do
+            if grep -qxF "$opt" "$ART/build.config.resolved"; then
+              echo "  ok      $opt"
+            else
+              echo "  MISSING $opt"
+              fail=1
+            fi
+          done
+          # Stock is 6.6.50-android15-8-...; ours differs only after the KMI
+          # generation, which same_magic() ignores when MODVERSIONS is on.
+          case "$KRELEASE" in
+            6.6.${EXPECT_SUBLEVEL}-android15-${EXPECT_KMI}-*)
+              echo "  ok      release string $KRELEASE (stock: 6.6.50-android15-8-gf4d86b214f24-ab13441063-4k)" ;;
+            *)
+              echo "  MISMATCH release string $KRELEASE"
+              echo "          expected 6.6.${EXPECT_SUBLEVEL}-android15-${EXPECT_KMI}-*"
+              fail=1 ;;
+          esac
+          [ "$fail" -eq 0 ] || { echo "::error::the built kernel does not match stock zahedan"; exit 1; }
+      - name: Package the AnyKernel3 zip
+        working-directory: ${{ env.WS }}
+        run: |
+          set -euo pipefail
+          ak="$PWD/ak3"
+          rm -rf "$ak"
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 "$ak"
+          rm -rf "$ak/.git" "$ak/.github" "$ak/README.md" \
+                 "$ak/ramdisk" "$ak/patch" "$ak/modules"
+          # Recreate the placeholder dirs AK3 expects to exist.
+          mkdir -p "$ak/ramdisk" "$ak/patch" "$ak/modules"
+          touch "$ak/ramdisk/.gitkeep" "$ak/patch/.gitkeep" "$ak/modules/.gitkeep"
+
+          cp -f "$GITHUB_WORKSPACE/recipe/anykernel3/anykernel.sh" "$ak/anykernel.sh"
+          # AK3 prints kernel.string during install; make it name the exact
+          # release so a mis-flashed zip is obvious on screen.
+          sed -i "s|^kernel\.string=.*|kernel.string=Daria Bond 1 (zahedan) GKI ${KRELEASE}|" \
+            "$ak/anykernel.sh"
+          grep '^kernel.string=' "$ak/anykernel.sh"
+
+          # ak3-core.sh flash_boot() picks the first match from a fixed list
+          # (zImage..., Image, ..., Image.gz, ..., Image.lz4). Ship exactly one
+          # so there is no ambiguity about what gets flashed. Image.gz matches
+          # the stock container and leaves the most slack in the 40 MiB
+          # partition.
+          cp -f "$ART/Image.gz" "$ak/Image.gz"
+
+          zipname="AK3-zahedan-${KRELEASE}-$(date -u +%Y%m%d).zip"
+          ( cd "$ak" && zip -r9 "$ART/$zipname" . -x '.git*' >/dev/null )
+          echo "ZIPNAME=$zipname" >> "$GITHUB_ENV"
+          ls -lh "$ART/$zipname"
+
+      - name: Build the flashable boot.img
+        working-directory: ${{ env.WS }}
+        env:
+          BOOT_IMG_URL: ${{ inputs.boot_img_url }}
+        run: |
+          set -euo pipefail
+          py="$PWD/prebuilts/build-tools/path/linux-x86/python3"
+          [ -x "$py" ] || py="$(command -v python3)"
+          avb="$PWD/prebuilts/kernel-build-tools/linux-x86/bin/avbtool"
+          work=/tmp/bootrepack
+          rm -rf "$work"; mkdir -p "$work/unpacked"
+          psize="$BOOT_PARTITION_SIZE"
+
+          stock=""
+          if [ -f "$GITHUB_WORKSPACE/recipe/boot/boot.img" ]; then
+            stock="$GITHUB_WORKSPACE/recipe/boot/boot.img"
+            echo "Using committed boot/boot.img as the template"
+          elif [ -n "${BOOT_IMG_URL:-}" ]; then
+            echo "Downloading the stock boot.img"
+            curl -fsSL "$BOOT_IMG_URL" -o "$work/stock-boot.img"
+            stock="$work/stock-boot.img"
+          fi
+
+          if [ -n "$stock" ]; then
+            magic="$(head -c 8 "$stock" | tr -d '\0')"
+            [ "$magic" = "ANDROID!" ] || {
+              echo "::error::$stock is not an Android boot image (magic: '$magic')"
+              exit 1
+            }
+            echo "::group::stock boot.img layout"
+            "$py" "$PWD/tools/mkbootimg/unpack_bootimg.py" --boot_img "$stock" --format=info || true
+            echo "::endgroup::"
+
+            # --format=mkbootimg emits the exact argument list that reproduces
+            # the input, so the repack differs from stock by the kernel alone.
+            "$py" "$PWD/tools/mkbootimg/unpack_bootimg.py" \
+              --boot_img "$stock" --out "$work/unpacked" --format=mkbootimg -0 \
+              > "$work/args0"
+
+            # mapfile -d '' treats NUL as a *terminator*, so N NUL-terminated
+            # arguments give exactly N elements - there is no trailing empty
+            # element to drop. Dropping one anyway is a real trap here: for
+            # header_version >= 3 unpack_bootimg emits --cmdline last, and
+            # zahedan's stock cmdline is empty, so the "cleanup" would delete
+            # that legitimately-empty value and leave mkbootimg with a dangling
+            # --cmdline ("expected one argument").
+            mapfile -d '' MKBOOTIMG_ARGS < "$work/args0"
+            printf 'unpack_bootimg emitted %d argument(s):\n' "${#MKBOOTIMG_ARGS[@]}"
+            printf '  [%s]\n' "${MKBOOTIMG_ARGS[@]}"
+
+            cp -f "$ART/Image.gz" "$work/kernel-payload"
+            replaced=0
+            for i in "${!MKBOOTIMG_ARGS[@]}"; do
+              if [ "${MKBOOTIMG_ARGS[$i]}" = "--kernel" ]; then
+                MKBOOTIMG_ARGS[$((i + 1))]="$work/kernel-payload"
+                replaced=1
+                break
+              fi
+            done
+            [ "$replaced" -eq 1 ] || {
+              echo "::error::unpack_bootimg emitted no --kernel argument"
+              exit 1
+            }
+            psize=$(stat -c %s "$stock")
+          else
+            # No stock image needed: zahedan's boot partition is pure GKI. The
+            # stock header is header_version 4, kernel only (ramdisk_size 0),
+            # empty cmdline, os_version field 0, no boot signature - so it can
+            # be reconstructed exactly rather than patched. (Verified against
+            # the OTA dump: header_size 1584, kernel gzip-compressed.)
+            echo "No stock boot.img supplied - building a GKI boot.img from scratch"
+            cp -f "$ART/Image.gz" "$work/kernel-payload"
+            MKBOOTIMG_ARGS=(
+              --header_version 4
+              --kernel "$work/kernel-payload"
+              --cmdline ""
+            )
+            printf '  [%s]\n' "${MKBOOTIMG_ARGS[@]}"
+          fi
+
+          "$py" "$PWD/tools/mkbootimg/mkbootimg.py" \
+            "${MKBOOTIMG_ARGS[@]}" --output "$work/boot-new.img"
+
+          # avbtool needs room for the footer and the vbmeta blob on top of the
+          # payload, so compare against --calc_max_image_size, not the raw
+          # partition size.
+          #
+          # The footer is written unsigned: re-signing needs the OEM's private
+          # AVB key. Stock carries SHA256_RSA2048; this image cannot. That is
+          # fine on an unlocked bootloader (which flashing a custom kernel
+          # already requires) but it will not pass locked verification.
+          if [ -x "$avb" ]; then
+            maxsize=$("$avb" add_hash_footer --partition_name boot \
+                        --partition_size "$psize" --calc_max_image_size)
+            newsize=$(stat -c %s "$work/boot-new.img")
+            echo "repacked $newsize B; max payload $maxsize B; partition $psize B"
+            if [ "$newsize" -gt "$maxsize" ]; then
+              echo "::error::boot.img ($newsize B) does not fit the boot partition (max payload $maxsize B of $psize B)"
+              exit 1
+            fi
+            "$avb" add_hash_footer --image "$work/boot-new.img" \
+              --partition_name boot --partition_size "$psize"
+            echo "AVB hash footer added (partition_size=$psize, unsigned)"
+            "$avb" info_image --image "$work/boot-new.img" | head -20
+          else
+            echo "::warning::avbtool not found - shipping boot.img without an AVB footer"
+          fi
+
+          cp -f "$work/boot-new.img" "$ART/boot.img"
+          "$py" "$PWD/tools/mkbootimg/unpack_bootimg.py" \
+            --boot_img "$ART/boot.img" --format=info || true
+          ls -lh "$ART/boot.img"
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: zahedan-kernel-${{ github.run_number }}
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            ${{ env.WS }}/artifacts/*.zip
+            ${{ env.WS }}/artifacts/boot.img
+            ${{ env.WS }}/artifacts/Image
+            ${{ env.WS }}/artifacts/Image.gz
+            ${{ env.WS }}/artifacts/Image.lz4
+            ${{ env.WS }}/artifacts/System.map
+            ${{ env.WS }}/artifacts/build.config.resolved
+            ${{ env.WS }}/artifacts/gki-info.txt
+            ${{ env.WS }}/artifacts/modules.builtin*
+
+      - name: Upload debug artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zahedan-debug-${{ github.run_number }}
+          if-no-files-found: ignore
+          retention-days: 7
+          path: |
+            ${{ env.WS }}/artifacts/vmlinux.zst
+            ${{ env.WS }}/artifacts/vmlinux.symvers
+            ${{ env.WS }}/artifacts/abi_symbollist
+            ${{ env.WS }}/artifacts/gki-boot*.img
+            ${{ env.WS }}/artifacts/modules/**
+
+      - name: Summary
+        if: always()
+        working-directory: ${{ env.WS }}
+        env:
+          GKI_TAG: ${{ inputs.gki_tag || 'android15-6.6.50_r00' }}
+          LTO: ${{ inputs.lto || 'default' }}
+        run: |
+          set -uo pipefail
+          {
+            echo "## zahedan GKI kernel"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| GKI tag | \`${GKI_TAG}\` |"
+            echo "| Kernel | \`${KVER:-unknown}\` |"
+            echo "| Release string | \`${KRELEASE:-unknown}\` |"
+            echo "| Stock release | \`6.6.50-android15-8-gf4d86b214f24-ab13441063-4k\` |"
+            echo "| LTO | \`${LTO}\` |"
+            echo "| AK3 zip | \`${ZIPNAME:-not built}\` |"
+            echo "| boot.img | $([ -f artifacts/boot.img ] && echo 'built (unsigned AVB footer)' || echo 'not built') |"
+            echo
+            echo "### Artifacts"
+            echo '```'
+            ls -lh artifacts 2>/dev/null || echo "(none)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Disk usage (diagnostics)
+        if: always()
+        run: df -h / /mnt || true
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+        with:
+          path: recipe
+
+      - name: Download the build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          # Only the flashable set; the debug artifact (vmlinux, ~200 MB) is
+          # deliberately not released.
+          name: zahedan-kernel-${{ github.run_number }}
+          path: dl
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          KVER: ${{ needs.build.outputs.kver }}
+          KRELEASE: ${{ needs.build.outputs.release }}
+          GKI_TAG: ${{ inputs.gki_tag || 'android15-6.6.50_r00' }}
+        run: |
+          set -euo pipefail
+          cd dl
+          mapfile -t assets < <(ls -1)
+          [ "${#assets[@]}" -gt 0 ] || { echo "::error::no artifacts to release"; exit 1; }
+          sha256sum -- "${assets[@]}" > SHA256SUMS
+          assets+=(SHA256SUMS)
+          cat SHA256SUMS
+
+          # The run number keeps two builds of the same tag from colliding.
+          tag="v${KRELEASE}-${GITHUB_RUN_NUMBER}"
+          # Invoked through `bash`: authored on Windows with core.filemode=false,
+          # so a missing exec bit would only show up here.
+          bash "$GITHUB_WORKSPACE/recipe/scripts/release-notes.sh" \
+            "$KRELEASE" "$KVER" "$GKI_TAG" "$GITHUB_RUN_NUMBER" \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            > /tmp/notes.md
+
+          gh release create "$tag" \
+            --title "zahedan GKI kernel ${KRELEASE} (build ${GITHUB_RUN_NUMBER})" \
+            --notes-file /tmp/notes.md \
+            --target "$GITHUB_SHA" \
+            "${assets[@]}"
+
+          url="$(gh release view "$tag" --json url --jq .url)"
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+          echo "RELEASE_URL=$url" >> "$GITHUB_ENV"
+          echo "published $url"
+
+      - name: Verify every asset actually uploaded
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # An asset stuck in state "starter" is a truncated upload; it never
+          # heals and the download 404s, but gh release create still exits 0.
+          bad="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" \
+                   --jq '.assets[] | select(.state != "uploaded") | .name')"
+          [ -z "$bad" ] || { echo "::error::assets not fully uploaded: $bad"; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" \
+            --jq '.assets[] | "  \(.state)  \(.size)  \(.name)"'
+
+      - name: Summary
+        if: always()
+        run: |
+          set -uo pipefail
+          {
+            echo "## zahedan GKI kernel - release"
+            echo
+            if [ -n "${RELEASE_URL:-}" ]; then
+              echo "Released [\`${RELEASE_TAG}\`](${RELEASE_URL})."
+            else
+              echo "No release was published."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
